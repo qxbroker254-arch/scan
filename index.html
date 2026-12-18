@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Denied Shipment Scan</title>
+<style>
+  body{font-family:sans-serif;max-width:440px;margin:auto;padding:12px}
+  select,input,button{width:100%;box-sizing:border-box;font-size:18px;padding:10px;margin:5px 0}
+  #reader{width:100%;min-height:60px;background:#eee}
+  #msg{font-size:18px;font-weight:bold;min-height:28px}
+  #log p{margin:4px 0;font-size:15px}
+</style>
+</head>
+<body>
+<h3>Denied Shipment Scan</h3>
+<select id="hub" onchange="setActions()"></select>
+<input id="pin" type="password" inputmode="numeric" placeholder="PIN">
+<select id="act"></select>
+<button id="camBtn" onclick="toggleCam()">Camera scan chalu korun</button>
+<div id="reader"></div>
+<input id="oid" placeholder="Ba hate Order ID likhun, Enter" onkeydown="if(event.key==='Enter')manual()">
+<p id="msg"></p>
+<div id="log"></div>
+<button onclick="list()">Pending list dekhun</button>
+<div id="pend"></div>
+<script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+const API = 'https://script.google.com/macros/s/AKfycbzUQdmv8hT-KWMDhanV-OS3EmkdWEfN_xnMYKA3s64bkjLg4-yv8ATrQONWvQOvW-vU/exec';
+
+const $ = id => document.getElementById(id);
+function say(t, ok){ $('msg').textContent = t; $('msg').style.color = ok ? 'green' : 'red'; }
+
+async function call(fn, args){
+  const r = await fetch(API, { method: 'POST', body: JSON.stringify({ fn, args }) });
+  const j = await r.json();
+  if (!j.ok) throw new Error(j.error);
+  return j.data;
+}
+
+function setActions(){
+  const a = $('hub').value === 'BARUIPUR HUB'
+    ? [['receive','Baruipur e Receive']]
+    : [['Denied','Denied Scan'],['Cancel','Cancel Scan'],['dispatch','Dispatch']];
+  $('act').replaceChildren(...a.map(x => new Option(x[1], x[0])));
+  $('pend').textContent = '';
+  try { localStorage.setItem('hub', $('hub').value); } catch (e) {}
+}
+
+let chain = Promise.resolve();
+function send(id){
+  id = String(id).trim();
+  if (!id) return;
+  say(id + ' ...', true);
+  chain = chain.then(() => call('submit', [$('hub').value, $('pin').value, $('act').value, id]))
+    .then(t => {
+      say(t, true);
+      if (navigator.vibrate) navigator.vibrate(100);
+      const p = document.createElement('p'); p.textContent = t;
+      $('log').prepend(p);
+      while ($('log').children.length > 6) $('log').lastChild.remove();
+    })
+    .catch(e => { say(e.message, false); if (navigator.vibrate) navigator.vibrate([200,100,200]); });
+}
+
+function manual(){ const v = $('oid').value; $('oid').value = ''; send(v); }
+
+let scanner = null, lastCode = '', lastTime = 0;
+async function toggleCam(){
+  if (scanner) { await stopCam(); return; }
+  try {
+    scanner = new Html5Qrcode('reader', {
+      formatsToSupport: [
+        Html5QrcodeSupportedFormats.CODE_128, Html5QrcodeSupportedFormats.CODE_39,
+        Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8,
+        Html5QrcodeSupportedFormats.ITF, Html5QrcodeSupportedFormats.QR_CODE
+      ],
+      useBarCodeDetectorIfSupported: true
+    });
+    await scanner.start({ facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 280, height: 140 } },
+      code => {
+        const now = Date.now();
+        if (code === lastCode && now - lastTime < 4000) return;
+        lastCode = code; lastTime = now;
+        send(code);
+      });
+    $('camBtn').textContent = 'Camera bondho korun';
+  } catch (e) {
+    scanner = null;
+    say('Camera chalu hoyni: ' + (e.message || e) + ' (Browser-e camera permission Allow korun)', false);
+  }
+}
+async function stopCam(){
+  try { await scanner.stop(); scanner.clear(); } catch (e) {}
+  scanner = null;
+  $('camBtn').textContent = 'Camera scan chalu korun';
+}
+
+async function list(){
+  try {
+    const rows = await call('pending', [$('hub').value, $('pin').value]);
+    $('pend').replaceChildren(...(rows.length ? rows : ['Kichu pending nei']).map(r => {
+      const p = document.createElement('p'); p.textContent = r; return p;
+    }));
+  } catch (e) { say(e.message, false); }
+}
+
+call('getHubs', []).then(h => {
+  $('hub').replaceChildren(...h.map(n => new Option(n, n)));
+  try { const s = localStorage.getItem('hub'); if (s && h.includes(s)) $('hub').value = s; } catch (e) {}
+  setActions();
+}).catch(e => say(e.message, false));
+</script>
+</body>
+</html>
