@@ -8,7 +8,7 @@
   body{font-family:sans-serif;max-width:440px;margin:auto;padding:12px}
   select,input,button{width:100%;box-sizing:border-box;font-size:18px;padding:10px;margin:5px 0}
   #reader{width:100%;min-height:60px;background:#eee}
-  #msg{font-size:18px;font-weight:bold;min-height:28px}
+  #msg{font-size:20px;font-weight:bold;min-height:30px}
   #log p{margin:4px 0;font-size:15px}
 </style>
 </head>
@@ -19,7 +19,7 @@
 <select id="act"></select>
 <button id="camBtn" onclick="toggleCam()">Camera scan chalu korun</button>
 <div id="reader"></div>
-<input id="oid" placeholder="Ba hate Order ID likhun, Enter" onkeydown="if(event.key==='Enter')manual()">
+<input id="oid" placeholder="Ba hate 11 digit Order ID likhun, Enter" inputmode="numeric" onkeydown="if(event.key==='Enter')manual()">
 <p id="msg"></p>
 <div id="log"></div>
 <button onclick="list()">Pending list dekhun</button>
@@ -29,7 +29,19 @@
 const API = 'https://script.google.com/macros/s/AKfycbzUQdmv8hT-KWMDhanV-OS3EmkdWEfN_xnMYKA3s64bkjLg4-yv8ATrQONWvQOvW-vU/exec';
 
 const $ = id => document.getElementById(id);
-function say(t, ok){ $('msg').textContent = t; $('msg').style.color = ok ? 'green' : 'red'; }
+const COLORS = { ok: 'green', dup: '#d97706', err: 'red', info: '#555' };
+function say(t, kind){ $('msg').textContent = t; $('msg').style.color = COLORS[kind] || COLORS.info; }
+
+let actx = null;
+function beep(freq, ms){
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = freq; g.gain.value = 0.2;
+    o.connect(g); g.connect(actx.destination); o.start(); o.stop(actx.currentTime + ms / 1000);
+  } catch (e) {}
+}
+function buzz(p){ try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
 
 async function call(fn, args){
   const r = await fetch(API, { method: 'POST', body: JSON.stringify({ fn, args }) });
@@ -44,51 +56,76 @@ function setActions(){
     : [['Denied','Denied Scan'],['Cancel','Cancel Scan'],['dispatch','Dispatch']];
   $('act').replaceChildren(...a.map(x => new Option(x[1], x[0])));
   $('pend').textContent = '';
+  done.clear();
   try { localStorage.setItem('hub', $('hub').value); } catch (e) {}
 }
 
+// Order ID = 11 digit. Barcode "35145878660-4606132" hole shudhu prothom 11 digit.
+function parseId(raw){
+  const m = String(raw).trim().match(/^(\d{11})(?:-\d+)?$/);
+  return m ? m[1] : null;
+}
+
+const done = new Map();   // id + action -> last shown time
 let chain = Promise.resolve();
 function send(id){
-  id = String(id).trim();
-  if (!id) return;
-  say(id + ' ...', true);
-  chain = chain.then(() => call('submit', [$('hub').value, $('pin').value, $('act').value, id]))
+  const key = $('act').value + ':' + id;
+  const now = Date.now();
+  if (done.has(key)) {
+    if (now - done.get(key) > 3000) {
+      done.set(key, now);
+      say('ALREADY SCANNED: ' + id, 'dup'); beep(300, 300); buzz([150,80,150]);
+    }
+    return;
+  }
+  done.set(key, now);
+  say(id + ' ...', 'info');
+  const hub = $('hub').value, pin = $('pin').value, act = $('act').value;
+  chain = chain.then(() => call('submit', [hub, pin, act, id]))
     .then(t => {
-      say(t, true);
-      if (navigator.vibrate) navigator.vibrate(100);
+      say(t, 'ok'); beep(1000, 150); buzz(120);
       const p = document.createElement('p'); p.textContent = t;
       $('log').prepend(p);
       while ($('log').children.length > 6) $('log').lastChild.remove();
     })
-    .catch(e => { say(e.message, false); if (navigator.vibrate) navigator.vibrate([200,100,200]); });
+    .catch(e => {
+      if (/^ALREADY/.test(e.message)) { say(e.message, 'dup'); beep(300, 300); buzz([150,80,150]); }
+      else { done.delete(key); say(e.message, 'err'); beep(200, 400); buzz([200,100,200]); }
+    });
 }
 
-function manual(){ const v = $('oid').value; $('oid').value = ''; send(v); }
+function manual(){
+  const v = $('oid').value; $('oid').value = '';
+  const id = parseId(v);
+  if (!id) { say('Order ID 11 digit hote hobe: ' + v, 'err'); return; }
+  send(id);
+}
 
-let scanner = null, lastCode = '', lastTime = 0;
+let scanner = null, cand = '', candCount = 0, candTime = 0;
+function onScan(raw){
+  const id = parseId(raw);
+  if (!id) return;                       // bhul pora barcode, ignore
+  const now = Date.now();
+  if (id === cand && now - candTime < 1500) candCount++; else { cand = id; candCount = 1; }
+  candTime = now;
+  if (candCount >= 2) { candCount = 0; send(id); }   // ekoi ID duibar porle tobei nibe
+}
+
 async function toggleCam(){
   if (scanner) { await stopCam(); return; }
   try {
     scanner = new Html5Qrcode('reader', {
-      formatsToSupport: [
-        Html5QrcodeSupportedFormats.CODE_128, Html5QrcodeSupportedFormats.CODE_39,
-        Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8,
-        Html5QrcodeSupportedFormats.ITF, Html5QrcodeSupportedFormats.QR_CODE
-      ],
+      formatsToSupport: [ Html5QrcodeSupportedFormats.CODE_39, Html5QrcodeSupportedFormats.CODE_128 ],
       useBarCodeDetectorIfSupported: true
     });
     await scanner.start({ facingMode: 'environment' },
-      { fps: 10, qrbox: { width: 280, height: 140 } },
-      code => {
-        const now = Date.now();
-        if (code === lastCode && now - lastTime < 4000) return;
-        lastCode = code; lastTime = now;
-        send(code);
-      });
+      { fps: 10, qrbox: (w, h) => ({ width: Math.max(200, w - 16), height: Math.max(100, Math.floor(h * 0.45)) }) },
+      onScan);
     $('camBtn').textContent = 'Camera bondho korun';
+    say('Barcode camera-r samne dhorun', 'info');
   } catch (e) {
     scanner = null;
-    say('Camera chalu hoyni: ' + (e.message || e) + ' (Browser-e camera permission Allow korun)', false);
+    say('Camera chalu hoyni: ' + (e.message || e) + ' (Browser-e camera permission Allow korun)', 'err');
   }
 }
 async function stopCam(){
@@ -103,14 +140,14 @@ async function list(){
     $('pend').replaceChildren(...(rows.length ? rows : ['Kichu pending nei']).map(r => {
       const p = document.createElement('p'); p.textContent = r; return p;
     }));
-  } catch (e) { say(e.message, false); }
+  } catch (e) { say(e.message, 'err'); }
 }
 
 call('getHubs', []).then(h => {
   $('hub').replaceChildren(...h.map(n => new Option(n, n)));
   try { const s = localStorage.getItem('hub'); if (s && h.includes(s)) $('hub').value = s; } catch (e) {}
   setActions();
-}).catch(e => say(e.message, false));
+}).catch(e => say(e.message, 'err'));
 </script>
 </body>
 </html>
