@@ -21,6 +21,7 @@
 <div id="reader"></div>
 <input id="oid" placeholder="Ba hate 11 digit Order ID likhun, Enter" inputmode="numeric" onkeydown="if(event.key==='Enter')manual()">
 <p id="msg"></p>
+<div id="confirmBox" style="display:none"><button id="confirmBtn" onclick="confirmYes()"></button><button onclick="confirmNo()">Na, bhul pora - bad din</button></div>
 <div id="log"></div>
 <button onclick="list()">Pending list dekhun</button>
 <div id="pend"></div>
@@ -56,7 +57,7 @@ function setActions(){
     : [['Denied','Denied Scan'],['Cancel','Cancel Scan'],['dispatch','Dispatch']];
   $('act').replaceChildren(...a.map(x => new Option(x[1], x[0])));
   $('pend').textContent = '';
-  done.clear();
+  done.clear(); recent.length = 0;
   try { localStorage.setItem('hub', $('hub').value); } catch (e) {}
 }
 
@@ -67,6 +68,7 @@ function parseId(raw){
 }
 
 const done = new Map();   // id + action -> last shown time
+const recent = [];        // somprotik scan kora ID (bhul-pora dhorar jonno)
 let chain = Promise.resolve();
 function send(id){
   const key = $('act').value + ':' + id;
@@ -79,6 +81,7 @@ function send(id){
     return;
   }
   done.set(key, now);
+  recent.push({ id, t: now }); if (recent.length > 20) recent.shift();
   say(id + ' ...', 'info');
   const hub = $('hub').value, pin = $('pin').value, act = $('act').value;
   chain = chain.then(() => call('submit', [hub, pin, act, id]))
@@ -90,7 +93,7 @@ function send(id){
     })
     .catch(e => {
       if (/^ALREADY/.test(e.message)) { say(e.message, 'dup'); beep(300, 300); buzz([150,80,150]); }
-      else { done.delete(key); say(e.message, 'err'); beep(200, 400); buzz([200,100,200]); }
+      else { done.delete(key); const i = recent.findIndex(r => r.id === id); if (i >= 0) recent.splice(i, 1); say(e.message, 'err'); beep(200, 400); buzz([200,100,200]); }
     });
 }
 
@@ -101,14 +104,58 @@ function manual(){
   send(id);
 }
 
-let scanner = null, cand = '', candCount = 0, candTime = 0;
+const STABLE_N = 4;       // ekoi ID porpor koyta bar poralei tobe nibe
+const GAP_MS = 1000;      // duto pora-r majhe er beshi gap hole abar shuru
+const COOLDOWN_MS = 2500; // scan holei ei somoy camera ignore korbe
+const NEAR_MS = 90000;    // ei somoyer moddhe proay-ekoi ID hole jiggesh korbe
+let scanner = null, cand = '', candCount = 0, candTime = 0, coolUntil = 0, pendingId = null;
+
+function hamming(a, b){
+  if (a.length !== b.length) return 99;
+  let d = 0; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+  return d;
+}
+
 function onScan(raw){
-  const id = parseId(raw);
-  if (!id) return;                       // bhul pora barcode, ignore
   const now = Date.now();
-  if (id === cand && now - candTime < 1500) candCount++; else { cand = id; candCount = 1; }
+  if (now < coolUntil || pendingId) return;
+  const id = parseId(raw);
+  if (!id) return;                          // bhul pora barcode, ignore
+  if (id === cand && now - candTime < GAP_MS) candCount++; else { cand = id; candCount = 1; }
   candTime = now;
-  if (candCount >= 2) { candCount = 0; send(id); }   // ekoi ID duibar porle tobei nibe
+  if (candCount < STABLE_N) { say('Padhche... ' + candCount + '/' + STABLE_N, 'info'); return; }
+  cand = ''; candCount = 0;
+  accept(id);
+}
+
+function accept(id){
+  const now = Date.now();
+  coolUntil = now + COOLDOWN_MS;
+  if (!done.has($('act').value + ':' + id)) {
+    const near = recent.find(r => now - r.t < NEAR_MS && r.id !== id && hamming(r.id, id) <= 2);
+    if (near) { askConfirm(id, near.id); return; }
+  }
+  send(id);
+}
+
+function askConfirm(id, nearId){
+  pendingId = id;
+  say('SAVDHAN: ' + id + ' ager scan kora ' + nearId + '-er proay ekoi. Bhul pora hote pare, label abar dhorun.', 'dup');
+  beep(300, 300); buzz([150, 80, 150]);
+  $('confirmBtn').textContent = 'Haan, ' + id + ' notun order, Confirm';
+  $('confirmBox').style.display = 'block';
+}
+function confirmYes(){
+  const id = pendingId; pendingId = null;
+  $('confirmBox').style.display = 'none';
+  coolUntil = Date.now() + 1000;
+  if (id) send(id);
+}
+function confirmNo(){
+  pendingId = null;
+  $('confirmBox').style.display = 'none';
+  coolUntil = Date.now() + 1500;
+  say('Bhul pora, bad dewa holo', 'info');
 }
 
 async function toggleCam(){
