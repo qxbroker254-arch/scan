@@ -33,6 +33,12 @@ const $ = id => document.getElementById(id);
 const COLORS = { ok: 'green', dup: '#d97706', err: 'red', info: '#555' };
 function say(t, kind){ $('msg').textContent = t; $('msg').style.color = COLORS[kind] || COLORS.info; }
 
+function addLog(t, kind){
+  const p = document.createElement('p'); p.textContent = t; p.style.color = COLORS[kind] || COLORS.info;
+  $('log').prepend(p);
+  while ($('log').children.length > 8) $('log').lastChild.remove();
+}
+
 let actx = null;
 function beep(freq, ms){
   try {
@@ -82,18 +88,15 @@ function send(id){
   }
   done.set(key, now);
   recent.push({ id, t: now }); if (recent.length > 20) recent.shift();
-  say(id + ' ...', 'info');
+  say(id + ' nilam, pathachhi...', 'info'); beep(1200, 80); buzz(40);
   const hub = $('hub').value, pin = $('pin').value, act = $('act').value;
   chain = chain.then(() => call('submit', [hub, pin, act, id]))
     .then(t => {
-      say(t, 'ok'); beep(1000, 150); buzz(120);
-      const p = document.createElement('p'); p.textContent = t;
-      $('log').prepend(p);
-      while ($('log').children.length > 6) $('log').lastChild.remove();
+      say(t, 'ok'); addLog(t, 'ok'); buzz(60);
     })
     .catch(e => {
-      if (/^ALREADY/.test(e.message)) { say(e.message, 'dup'); beep(300, 300); buzz([150,80,150]); }
-      else { done.delete(key); const i = recent.findIndex(r => r.id === id); if (i >= 0) recent.splice(i, 1); say(e.message, 'err'); beep(200, 400); buzz([200,100,200]); }
+      if (/^ALREADY/.test(e.message)) { say(e.message, 'dup'); addLog(e.message, 'dup'); beep(300, 300); buzz([150,80,150]); }
+      else { done.delete(key); const i = recent.findIndex(r => r.id === id); if (i >= 0) recent.splice(i, 1); say(e.message, 'err'); addLog(e.message, 'err'); beep(200, 400); buzz([200,100,200]); }
     });
 }
 
@@ -104,9 +107,9 @@ function manual(){
   send(id);
 }
 
-const STABLE_N = 4;       // ekoi ID porpor koyta bar poralei tobe nibe
+let stableN = 4;          // ekoi ID porpor koyta bar poralei tobe nibe (native camera-te 2)
 const GAP_MS = 1000;      // duto pora-r majhe er beshi gap hole abar shuru
-const COOLDOWN_MS = 2500; // scan holei ei somoy camera ignore korbe
+const COOLDOWN_MS = 1200; // scan holei ei somoy camera ignore korbe
 const NEAR_MS = 90000;    // ei somoyer moddhe proay-ekoi ID hole jiggesh korbe
 let scanner = null, cand = '', candCount = 0, candTime = 0, coolUntil = 0, pendingId = null;
 
@@ -123,7 +126,7 @@ function onScan(raw){
   if (!id) return;                          // bhul pora barcode, ignore
   if (id === cand && now - candTime < GAP_MS) candCount++; else { cand = id; candCount = 1; }
   candTime = now;
-  if (candCount < STABLE_N) { say('Padhche... ' + candCount + '/' + STABLE_N, 'info'); return; }
+  if (candCount < stableN) return;
   cand = ''; candCount = 0;
   accept(id);
 }
@@ -158,16 +161,50 @@ function confirmNo(){
   say('Bhul pora, bad dewa holo', 'info');
 }
 
-async function toggleCam(){
-  if (scanner) { await stopCam(); return; }
+let stream = null, detector = null, loopOn = false, video = null;
+
+async function startNative(){
+  if (!('BarcodeDetector' in window) || !navigator.mediaDevices) throw new Error('native nei');
+  const sup = await BarcodeDetector.getSupportedFormats();
+  const want = ['code_39', 'code_128'].filter(f => sup.includes(f));
+  if (!want.length) throw new Error('native format nei');
+  detector = new BarcodeDetector({ formats: want });
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  video = document.createElement('video');
+  video.setAttribute('playsinline', ''); video.muted = true; video.style.width = '100%';
+  video.srcObject = stream;
+  await video.play();
+  $('reader').replaceChildren(video);
   try {
-    scanner = new Html5Qrcode('reader', {
-      formatsToSupport: [ Html5QrcodeSupportedFormats.CODE_39, Html5QrcodeSupportedFormats.CODE_128 ],
-      useBarCodeDetectorIfSupported: true
-    });
-    await scanner.start({ facingMode: 'environment' },
-      { fps: 10, qrbox: (w, h) => ({ width: Math.max(200, w - 16), height: Math.max(100, Math.floor(h * 0.45)) }) },
-      onScan);
+    const tr = stream.getVideoTracks()[0];
+    const caps = tr.getCapabilities ? tr.getCapabilities() : {};
+    if (caps.focusMode && caps.focusMode.includes('continuous')) await tr.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+  } catch (e) {}
+  stableN = 2; loopOn = true;
+  (async function tick(){
+    while (loopOn) {
+      try { if (video.readyState >= 2) for (const c of await detector.detect(video)) onScan(c.rawValue); } catch (e) {}
+      await new Promise(r => setTimeout(r, 30));
+    }
+  })();
+}
+
+async function startFallback(){
+  scanner = new Html5Qrcode('reader', {
+    formatsToSupport: [ Html5QrcodeSupportedFormats.CODE_39, Html5QrcodeSupportedFormats.CODE_128 ]
+  });
+  stableN = 4;
+  await scanner.start({ facingMode: 'environment' },
+    { fps: 10, qrbox: (w, h) => ({ width: Math.max(200, w - 16), height: Math.max(100, Math.floor(h * 0.45)) }) },
+    onScan);
+}
+
+async function toggleCam(){
+  if (scanner || loopOn) { await stopCam(); return; }
+  try {
+    try { await startNative(); }
+    catch (e) { await stopCam(); await startFallback(); }
     $('camBtn').textContent = 'Camera bondho korun';
     say('Barcode camera-r samne dhorun', 'info');
   } catch (e) {
@@ -176,8 +213,10 @@ async function toggleCam(){
   }
 }
 async function stopCam(){
-  try { await scanner.stop(); scanner.clear(); } catch (e) {}
-  scanner = null;
+  loopOn = false;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  if (scanner) { try { await scanner.stop(); scanner.clear(); } catch (e) {} scanner = null; }
+  $('reader').textContent = '';
   $('camBtn').textContent = 'Camera scan chalu korun';
 }
 
